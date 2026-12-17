@@ -1,0 +1,91 @@
+import os
+import re
+
+from flask import Flask, jsonify, request, send_from_directory
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (
+    NoTranscriptFound,
+    TranscriptsDisabled,
+    VideoUnavailable,
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__, static_folder=None)
+
+ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})")
+
+
+def extract_video_id(value: str):
+    value = (value or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+        return value
+    m = ID_RE.search(value)
+    return m.group(1) if m else None
+
+
+def fetch_transcript(video_id: str):
+    api = YouTubeTranscriptApi()
+    fetched = api.fetch(video_id, languages=["en", "ar", "es", "fr", "de"])
+    return [
+        {"start": s.start, "duration": s.duration, "text": s.text}
+        for s in fetched
+    ]
+
+
+@app.get("/")
+def index():
+    return send_from_directory(BASE_DIR, "index.html")
+
+
+@app.post("/api/transcript")
+def transcript():
+    data = request.get_json(silent=True) or {}
+    video_id = extract_video_id(data.get("url", ""))
+    if not video_id:
+        return jsonify(error="That doesn't look like a YouTube link."), 400
+    try:
+        segments = fetch_transcript(video_id)
+    except TranscriptsDisabled:
+        return jsonify(error="This video has transcripts disabled."), 404
+    except NoTranscriptFound:
+        return jsonify(error="No transcript found in a supported language."), 404
+    except VideoUnavailable:
+        return jsonify(error="Video unavailable."), 404
+    except Exception as e:  # network blocks, rate limits, etc.
+        return jsonify(error=f"Couldn't fetch transcript: {e}"), 502
+    return jsonify(video_id=video_id, segments=segments)
+
+
+@app.post("/api/summary")
+def summary():
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return jsonify(error="Summaries are off: set ANTHROPIC_API_KEY on the server."), 501
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify(error="No transcript text provided."), 400
+
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=key)
+    msg = client.messages.create(
+        model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
+        max_tokens=1200,
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "Summarize this YouTube transcript. Give a 2-3 sentence overview, "
+                    "then 5-8 key takeaways as bullets, then a short list of chapters "
+                    "with approximate timestamps if the text includes them.\n\n"
+                    + text[:120000]
+                ),
+            }
+        ],
+    )
+    return jsonify(summary="".join(b.text for b in msg.content if b.type == "text"))
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
